@@ -233,6 +233,7 @@ class TestModelBase(unittest.TestCase):
                 "Authorization": "Bearer faketoken",
             },
             proxies=None,
+            timeout=None,
         )
         self.assertEqual(len(f_list), 9)
 
@@ -255,6 +256,7 @@ class TestModelBase(unittest.TestCase):
                 "Authorization": "Bearer faketoken",
             },
             proxies=None,
+            timeout=None,
         )
         self.assertEqual(len(f_list), 9)
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 
 import typer
@@ -14,7 +15,18 @@ from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError as PydanticValidationError
 
 from .. import __version__
-from .auth import DEFAULT_HOST, DEFAULT_TOKEN_TYPE, Credentials, configure
+from .auth import (
+    DEFAULT_HOST,
+    DEFAULT_RETRIES,
+    DEFAULT_TIMEOUT,
+    DEFAULT_TOKEN_TYPE,
+    ConfigError,
+    Credentials,
+    configure,
+    renewal_hint,
+)
+
+MAX_TIMEOUT = 86400.0  # one day: anything larger is a typo, and huge values overflow `requests`
 
 app = typer.Typer(
     add_completion=False,
@@ -46,6 +58,28 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _env_number(name: str, default, cast, minimum, maximum=None):
+    """Read a numeric env var; raise :class:`ConfigError` naming it unless ``minimum <= value <= maximum``.
+
+    Infinity and NaN are refused: ``requests`` cannot use them as a timeout.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = cast(raw.strip())
+    except ValueError:
+        kind = "an integer" if cast is int else "a number"
+        raise ConfigError(f"{name} must be {kind}, got {raw!r}.") from None
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ConfigError(f"{name} must be a finite number, got {raw!r}.")
+    if value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {raw!r}.")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} must be <= {maximum}, got {raw!r}.")
+    return value
+
+
 def _resolve_credentials(
     host: str | None,
     token: str | None,
@@ -54,6 +88,7 @@ def _resolve_credentials(
     password: str | None,
     tls_verify: bool | None,
 ) -> Credentials:
+    timeout = _env_number("TAIGA_TIMEOUT", DEFAULT_TIMEOUT, float, 0.0, MAX_TIMEOUT)
     return Credentials(
         host=host or os.environ.get("TAIGA_HOST", DEFAULT_HOST),
         tls_verify=_env_bool("TAIGA_TLS_VERIFY", True) if tls_verify is None else tls_verify,
@@ -61,7 +96,19 @@ def _resolve_credentials(
         token_type=token_type or os.environ.get("TAIGA_TOKEN_TYPE", DEFAULT_TOKEN_TYPE),
         username=username or os.environ.get("TAIGA_USERNAME"),
         password=password or os.environ.get("TAIGA_PASSWORD"),
+        timeout=timeout or None,
+        retries=_env_number("TAIGA_RETRIES", DEFAULT_RETRIES, int, 0),
     )
+
+
+def _configure_from(*args) -> None:
+    """Resolve the credentials and configure the server; on a bad setting print it and exit with status 1."""
+    try:
+        credentials = _resolve_credentials(*args)
+    except ConfigError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    configure(credentials)
 
 
 HostOption = typer.Option(None, help="Taiga instance host (default: TAIGA_HOST env var, or https://api.taiga.io).")
@@ -92,7 +139,7 @@ def serve(
     --token/--password on the command line can expose them via the process
     list; prefer the environment variables where possible.
     """
-    configure(_resolve_credentials(host, token, token_type, username, password, tls_verify))
+    _configure_from(host, token, token_type, username, password, tls_verify)
 
     from .server import mcp
 
@@ -110,7 +157,7 @@ def list_tools(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Include each tool's JSON input schema."),
 ) -> None:
     """List every tool exposed by the MCP server."""
-    configure(_resolve_credentials(host, token, token_type, username, password, tls_verify))
+    _configure_from(host, token, token_type, username, password, tls_verify)
 
     from .server import mcp
 
@@ -144,7 +191,7 @@ def call(
         typer.echo(f"Invalid JSON in --json: {exc}", err=True)
         raise typer.Exit(1) from exc
 
-    configure(_resolve_credentials(host, token, token_type, username, password, tls_verify))
+    _configure_from(host, token, token_type, username, password, tls_verify)
 
     from .server import mcp
 
@@ -158,7 +205,8 @@ def call(
         elif isinstance(cause, PydanticValidationError):
             typer.echo(f"Invalid arguments for {tool_name}: {cause}", err=True)
         else:
-            typer.echo(f"Error calling {tool_name}: {cause if cause is not None else exc}", err=True)
+            detail = f"{cause}{renewal_hint(cause)}" if cause is not None else exc
+            typer.echo(f"Error calling {tool_name}: {detail}", err=True)
         raise typer.Exit(1) from exc
     except MCPError as exc:
         typer.echo(f"Error calling {tool_name}: {exc}", err=True)

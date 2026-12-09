@@ -4,9 +4,11 @@ import json
 import os
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from taiga.mcp_server import cli
+from taiga.mcp_server.auth import ConfigError
 
 runner = CliRunner()
 
@@ -30,6 +32,132 @@ def test_env_bool_truthy_values():
     for value in ("1", "true", "yes", "anything-else"):
         with patch.dict("os.environ", {"TAIGA_TLS_VERIFY": value}):
             assert cli._env_bool("TAIGA_TLS_VERIFY", False) is True
+
+
+# --- _env_number ----------------------------------------------------------------------------
+
+
+def test_env_number_default_when_unset():
+    with patch.dict("os.environ", {}, clear=False):
+        os.environ.pop("TAIGA_TIMEOUT", None)
+        assert cli._env_number("TAIGA_TIMEOUT", 30.0, float, 0.0) == 30.0
+
+
+def test_env_number_parses_value():
+    with patch.dict("os.environ", {"TAIGA_TIMEOUT": "5"}):
+        assert cli._env_number("TAIGA_TIMEOUT", 30.0, float, 0.0) == 5.0
+    with patch.dict("os.environ", {"TAIGA_RETRIES": "2"}):
+        assert cli._env_number("TAIGA_RETRIES", 3, int, 0) == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "cast", "minimum"),
+    [
+        ("TAIGA_TIMEOUT", "abc", float, 0.0),
+        ("TAIGA_TIMEOUT", "-1", float, 0.0),
+        ("TAIGA_RETRIES", "x", int, 0),
+        ("TAIGA_RETRIES", "-1", int, 0),
+        ("TAIGA_RETRIES", "1.5", int, 0),
+    ],
+)
+def test_env_number_invalid_raises_naming_variable(name, value, cast, minimum):
+    with patch.dict("os.environ", {name: value}), pytest.raises(ConfigError, match=name):
+        cli._env_number(name, 1, cast, minimum)
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "Infinity", "nan", "1e300", "86400.5"])
+def test_resolve_credentials_rejects_non_finite_or_huge_timeout(value):
+    with (
+        patch.dict("os.environ", {"TAIGA_TIMEOUT": value}),
+        pytest.raises(ConfigError, match="TAIGA_TIMEOUT") as excinfo,
+    ):
+        _resolve()
+    assert value in str(excinfo.value)
+
+
+def test_resolve_credentials_accepts_timeout_cap():
+    with patch.dict("os.environ", {"TAIGA_TIMEOUT": "86400"}):
+        assert _resolve().timeout == 86400.0
+
+
+def test_env_number_rejects_above_maximum():
+    with (
+        patch.dict("os.environ", {"TAIGA_TIMEOUT": "86401"}),
+        pytest.raises(ConfigError, match=r"TAIGA_TIMEOUT must be <= 86400"),
+    ):
+        cli._env_number("TAIGA_TIMEOUT", 30.0, float, 0.0, 86400.0)
+
+
+def test_env_number_non_finite_message():
+    with (
+        patch.dict("os.environ", {"TAIGA_TIMEOUT": "inf"}),
+        pytest.raises(ConfigError, match=r"TAIGA_TIMEOUT must be a finite number, got 'inf'"),
+    ):
+        cli._env_number("TAIGA_TIMEOUT", 30.0, float, 0.0)
+
+
+@pytest.mark.parametrize("value", ["3.0", "2.5", "x", "1e300"])
+def test_env_number_int_reports_must_be_integer(value):
+    with (
+        patch.dict("os.environ", {"TAIGA_RETRIES": value}),
+        pytest.raises(ConfigError, match=r"TAIGA_RETRIES must be an integer"),
+    ):
+        cli._env_number("TAIGA_RETRIES", 3, int, 0)
+
+
+def test_env_number_float_reports_must_be_number():
+    with (
+        patch.dict("os.environ", {"TAIGA_TIMEOUT": "abc"}),
+        pytest.raises(ConfigError, match=r"TAIGA_TIMEOUT must be a number"),
+    ):
+        cli._env_number("TAIGA_TIMEOUT", 30.0, float, 0.0)
+
+
+def _resolve():
+    return cli._resolve_credentials(None, "tok", None, None, None, None)
+
+
+def test_resolve_credentials_timeout_retries_defaults():
+    with patch.dict("os.environ", {}, clear=False):
+        os.environ.pop("TAIGA_TIMEOUT", None)
+        os.environ.pop("TAIGA_RETRIES", None)
+        credentials = _resolve()
+    assert credentials.timeout == 30.0
+    assert credentials.retries == 3
+
+
+def test_resolve_credentials_timeout_and_retries_from_env():
+    with patch.dict("os.environ", {"TAIGA_TIMEOUT": "5", "TAIGA_RETRIES": "0"}):
+        credentials = _resolve()
+    assert credentials.timeout == 5.0
+    assert credentials.retries == 0
+
+
+def test_resolve_credentials_timeout_zero_disables():
+    with patch.dict("os.environ", {"TAIGA_TIMEOUT": "0"}):
+        assert _resolve().timeout is None
+
+
+def test_resolve_credentials_invalid_timeout_raises():
+    with (
+        patch.dict("os.environ", {"TAIGA_TIMEOUT": "abc"}),
+        pytest.raises(ConfigError, match="TAIGA_TIMEOUT"),
+    ):
+        _resolve()
+    with (
+        patch.dict("os.environ", {"TAIGA_TIMEOUT": "-1"}),
+        pytest.raises(ConfigError, match="TAIGA_TIMEOUT"),
+    ):
+        _resolve()
+
+
+def test_resolve_credentials_invalid_retries_raises():
+    for value in ("-1", "x"):
+        with (
+            patch.dict("os.environ", {"TAIGA_RETRIES": value}),
+            pytest.raises(ConfigError, match="TAIGA_RETRIES"),
+        ):
+            _resolve()
 
 
 # --- serve ------------------------------------------------------------------------------
@@ -214,3 +342,45 @@ def test_version_flag_prints_version_and_exits():
 
     assert result.exit_code == 0
     assert __version__ in result.output
+
+
+@patch("taiga.mcp_server.auth._credentials", None)
+def test_call_static_token_401_prints_renewal_hint(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import taiga.mcp_server.server as server_mod
+    from taiga.exceptions import TaigaRestException
+
+    client = MagicMock()
+    client.raw_request.on_unauthorized = None
+    client.me.side_effect = TaigaRestException("http://x", 401, '{"detail": "Given token not valid"}', "GET")
+    from taiga.mcp_server import auth as auth_mod
+
+    def fake_get_client():
+        # like the real get_client: `call` resets the cached client, the first use rebuilds it
+        auth_mod._client = client
+        return client
+
+    monkeypatch.setattr(auth_mod, "_client", None)
+    monkeypatch.setattr(server_mod, "get_client", fake_get_client)
+
+    result = runner.invoke(cli.app, ["call", "whoami", "--json", "{}"])
+
+    assert result.exit_code == 1
+    assert "Error calling whoami" in result.output
+    assert "static tokens cannot be renewed" in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["serve", "--token", "tok"], ["list-tools", "--token", "tok"], ["call", "whoami", "--token", "tok"]],
+)
+@patch("taiga.mcp_server.cli.configure")
+def test_invalid_env_config_exits_cleanly(mock_configure, args):
+    with patch.dict("os.environ", {"TAIGA_TIMEOUT": "abc"}):
+        result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "TAIGA_TIMEOUT must be a number, got 'abc'." in result.output
+    mock_configure.assert_not_called()

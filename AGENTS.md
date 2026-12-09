@@ -54,7 +54,10 @@ globally" / "add it to my user-wide config", follow this procedure:
      `TAIGA_USERNAME` and `TAIGA_PASSWORD`. A token takes precedence if both
      are configured.
    - Optional: `TAIGA_TOKEN_TYPE` (default `Bearer`), `TAIGA_TLS_VERIFY`
-     (default `true`).
+     (default `true`), `TAIGA_TIMEOUT` (seconds per request, default `30`,
+     `0` disables) and `TAIGA_RETRIES` (retries of a read-only request,
+     default `3`). With username/password the server logs in again by itself
+     when its session expires; a static `TAIGA_TOKEN` cannot be renewed.
 
    Never pass `--token`/`--password` as CLI arguments — they'd be visible in
    the process list. Always pass credentials as environment variables.

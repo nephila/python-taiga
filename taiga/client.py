@@ -58,6 +58,13 @@ class TaigaAPI:
     :param tls_verify: verify server certificate
     :param auth_type: authentication type identifier
     :param proxies: a dictionary of proxies to use for requests
+    :param timeout: ``requests`` timeout in seconds for every request (default: no timeout)
+    :param retries: how many times a GET is retried on a network error or a 502/503/504
+        answer (default: 0)
+    :param on_unauthorized: callable returning a fresh token, called once on a 401 before
+        the request is replayed (default: None, the 401 is raised)
+    :param raise_server_errors: raise :class:`~taiga.exceptions.TaigaRestException` for any
+        answer above 500 on every verb, instead of returning it (default: False)
     """
 
     def __init__(
@@ -68,6 +75,10 @@ class TaigaAPI:
         tls_verify=True,
         auth_type="normal",
         proxies=None,
+        timeout=None,
+        retries=0,
+        on_unauthorized=None,
+        raise_server_errors=False,
     ):
         self.host = host
         self.token = token
@@ -76,13 +87,30 @@ class TaigaAPI:
         self.tls_verify = tls_verify
         self.auth_type = auth_type
         self.proxies = proxies
+        self.timeout = timeout
+        self.retries = retries
+        self.on_unauthorized = on_unauthorized
+        self.raise_server_errors = raise_server_errors
         if not self.tls_verify:
             requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
         if token:
-            self.raw_request = RequestMaker(
-                "/api/v1", self.host, self.token, self.token_type, self.tls_verify, proxies=proxies
-            )
+            self.raw_request = self._make_request_maker(self.token_type)
             self._init_resources()
+
+    def _make_request_maker(self, token_type):
+        """Build the ``RequestMaker`` for the current token, carrying over this client's request settings."""
+        return RequestMaker(
+            "/api/v1",
+            self.host,
+            self.token,
+            token_type,
+            self.tls_verify,
+            proxies=self.proxies,
+            timeout=self.timeout,
+            retries=self.retries,
+            on_unauthorized=self.on_unauthorized,
+            raise_server_errors=self.raise_server_errors,
+        )
 
     def _init_resources(self):
         self.projects = Projects(self.raw_request)
@@ -148,17 +176,20 @@ class TaigaAPI:
         try:
             full_url = utils.urljoin(self.host, "/api/v1/auth")
             response = requests.post(
-                full_url, data=json.dumps(payload), headers=headers, verify=self.tls_verify, proxies=self.proxies
+                full_url,
+                data=json.dumps(payload),
+                headers=headers,
+                verify=self.tls_verify,
+                proxies=self.proxies,
+                timeout=self.timeout,
             )
-        except RequestException:
-            raise exceptions.TaigaRestException(full_url, 400, "NETWORK ERROR", "POST")
+        except RequestException as exc:
+            raise exceptions.TaigaNetworkError(full_url, 400, f"Network error ({type(exc).__name__})", "POST") from exc
         if response.status_code != 200:
             raise exceptions.TaigaRestException(full_url, response.status_code, response.text, "POST")
         self.token = response.json()["auth_token"]
         self.token_refresh = response.json()["refresh"]
-        self.raw_request = RequestMaker(
-            "/api/v1", self.host, self.token, "Bearer", self.tls_verify, proxies=self.proxies
-        )
+        self.raw_request = self._make_request_maker("Bearer")
         self._init_resources()
 
     def auth_app(self, app_id, auth_code, state):
@@ -180,10 +211,15 @@ class TaigaAPI:
         try:
             full_url = utils.urljoin(self.host, "/api/v1/application-tokens/validate")
             response = requests.post(
-                full_url, data=json.dumps(payload), headers=headers, verify=self.tls_verify, proxies=self.proxies
+                full_url,
+                data=json.dumps(payload),
+                headers=headers,
+                verify=self.tls_verify,
+                proxies=self.proxies,
+                timeout=self.timeout,
             )
-        except RequestException:
-            raise exceptions.TaigaRestException(full_url, 400, "NETWORK ERROR", "POST")
+        except RequestException as exc:
+            raise exceptions.TaigaNetworkError(full_url, 400, f"Network error ({type(exc).__name__})", "POST") from exc
         if response.status_code != 200:
             raise exceptions.TaigaRestException(full_url, response.status_code, response.text, "POST")
         token = response.json().get("token", None)
@@ -211,15 +247,18 @@ class TaigaAPI:
         try:
             full_url = utils.urljoin(self.host, "/api/v1/auth/refresh")
             response = requests.post(
-                full_url, data=json.dumps(payload), headers=headers, verify=self.tls_verify, proxies=self.proxies
+                full_url,
+                data=json.dumps(payload),
+                headers=headers,
+                verify=self.tls_verify,
+                proxies=self.proxies,
+                timeout=self.timeout,
             )
-        except RequestException:
-            raise exceptions.TaigaRestException(full_url, 400, "NETWORK ERROR", "POST")
+        except RequestException as exc:
+            raise exceptions.TaigaNetworkError(full_url, 400, f"Network error ({type(exc).__name__})", "POST") from exc
         if response.status_code != 200:
             raise exceptions.TaigaRestException(full_url, response.status_code, response.text, "POST")
         self.token = response.json()["auth_token"]
         self.token_refresh = response.json()["refresh"]
-        self.raw_request = RequestMaker(
-            "/api/v1", self.host, self.token, "Bearer", self.tls_verify, proxies=self.proxies
-        )
+        self.raw_request = self._make_request_maker("Bearer")
         self._init_resources()
