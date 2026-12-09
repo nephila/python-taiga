@@ -74,6 +74,15 @@ command-line flags (flags take precedence over the environment). The
    * - ``TAIGA_TLS_VERIFY``
      - ``--tls-verify`` / ``--no-tls-verify``
      - Verify TLS certificates. Defaults to ``true``.
+   * - ``TAIGA_TIMEOUT``
+     - (none)
+     - Timeout, in seconds, applied to every request to Taiga. Defaults to
+       ``30``; ``0`` disables the timeout. Negative, non-numeric or infinite
+       values, and values above ``86400`` (one day), are rejected at start.
+   * - ``TAIGA_RETRIES``
+     - (none)
+     - How many times a failed read-only request is retried. Defaults to
+       ``3``; ``0`` disables retries. Must be an integer ``>= 0``.
 
 .. warning:: Prefer the environment variables over the CLI flags for
              ``--token``/``--password``: command-line arguments are visible
@@ -87,6 +96,46 @@ command-line flags (flags take precedence over the environment). The
           issues long-lived tokens, configure ``TAIGA_USERNAME``/
           ``TAIGA_PASSWORD`` rather than a fixed ``TAIGA_TOKEN`` - the server
           re-authenticates fresh every time it starts.
+
+************************************
+Timeouts, retries and session expiry
+************************************
+
+Requests to Taiga have a timeout (``TAIGA_TIMEOUT``), so an unreachable
+instance makes a tool call fail instead of hanging the server.
+
+``GET`` requests are retried up to ``TAIGA_RETRIES`` times, with a short
+backoff (0.5, 1, then 2 seconds), when the connection fails or Taiga answers
+``502``, ``503`` or ``504``. Requests that change data (``POST``, ``PUT``,
+``PATCH``, ``DELETE``) are never retried, so a write is not applied twice.
+
+The timeout applies to each wait for the connection or for data, not to the
+request as a whole, so an unreachable Taiga can take about
+``(1 + TAIGA_RETRIES) x TAIGA_TIMEOUT`` plus the backoff before a ``GET``
+fails: about two minutes with the defaults. A ``401`` that triggers a new
+login and a replay can double that. Lower ``TAIGA_TIMEOUT`` and/or
+``TAIGA_RETRIES`` if tool calls should give up sooner.
+
+Answers above ``500`` (typically ``502``, ``503`` or ``504`` from a proxy in
+front of an unavailable Taiga) are reported as errors for every request, once
+any ``GET`` retries are exhausted: a write that got such an answer is never
+reported as successful.
+
+When the server was started with ``TAIGA_USERNAME``/``TAIGA_PASSWORD`` and
+Taiga answers ``401`` (the session token expired), it logs in again and
+replays the request once, with no restart needed. File uploads are replayed
+only if the file can be rewound.
+
+.. note:: With a static ``TAIGA_TOKEN`` the server cannot renew the session:
+          a ``401`` is reported as an error (saying the token expired or is
+          invalid and cannot be renewed) and you must supply a fresh token
+          and restart the server. Prefer username/password unless your
+          instance issues long-lived tokens. If the new login itself fails,
+          the ``401`` error names the login failure too.
+
+Taiga errors (network failures, authentication errors, configuration
+errors) are reported to the MCP client with the actual message rather than a
+generic "Error executing tool".
 
 ******************************
 Running the server standalone

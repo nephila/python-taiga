@@ -78,6 +78,54 @@ To ignore SSL certificate verification (use at your own risk!) use ``tls_verify`
         tls_verify=False
     )
 
+.. _Timeouts and retries:
+
+Timeouts, retries and expired sessions
+======================================
+
+By default the client behaves as it always did: no timeout, no retries, a
+``401`` is raised as is, and answers above ``500`` other than ``500`` itself
+are returned rather than raised. These arguments opt in to a more resilient
+behaviour:
+
+* ``timeout``: seconds passed to ``requests`` for every request (including
+  ``auth()``, ``refresh_token()`` and ``auth_app()``). It bounds each wait for
+  the connection or for data, not the request as a whole.
+* ``retries``: how many times a ``GET`` is retried, with a short backoff, on a
+  connection failure or a ``502``/``503``/``504`` answer. Requests that change
+  data are never retried. Once the retries are exhausted, the last ``5xx``
+  answer is raised as ``TaigaRestException``.
+* ``on_unauthorized``: a callable returning a fresh token. On a ``401`` it is
+  called once and the request replayed with the new token; if it returns
+  nothing or raises, the original ``401`` is raised (its message then names
+  the login failure). The callback runs under a lock, so it must not send
+  requests through the same client: perform a fresh login with a separate
+  ``TaigaAPI`` and return its token.
+* ``raise_server_errors``: raise ``TaigaRestException`` for any answer above
+  ``500`` on every request, instead of returning it, so a write that a proxy
+  answered with ``502``/``503``/``504`` is never taken for a success.
+
+Connection failures (timeouts, refused connections, ...) raise
+``taiga.exceptions.TaigaNetworkError``, a subclass of ``TaigaRestException``.
+
+.. code:: python
+
+    from taiga import TaigaAPI
+
+    def relogin():
+        fresh = TaigaAPI(host='http://taiga.my.host.org', timeout=30)
+        fresh.auth(username='user', password='psw')
+        return fresh.token
+
+    api = TaigaAPI(
+        host='http://taiga.my.host.org',
+        timeout=30,
+        retries=3,
+        on_unauthorized=relogin,
+        raise_server_errors=True,
+    )
+    api.auth(username='user', password='psw')
+
 .. _Application authentication:
 
 Application authentication
