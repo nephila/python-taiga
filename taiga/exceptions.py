@@ -19,3 +19,7 @@ class TaigaRestException(TaigaException):  # noqa: N818
         if not message:
             message = f"Status: {status_code} on URI: {uri}"
         super().__init__(message)
+
+
+class TaigaNetworkError(TaigaRestException):
+    """Raised when the request could not reach Taiga (timeout, connection failure, ...)."""

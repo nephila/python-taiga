@@ -26,6 +26,7 @@ class TestPoints(unittest.TestCase):
             params={"moveTo": 2},
             verify=True,
             proxies=None,
+            timeout=None,
         )
 
     @patch("taiga.requestmaker.requests.delete")
@@ -39,4 +40,5 @@ class TestPoints(unittest.TestCase):
             params={"moveTo": 2},
             verify=True,
             proxies=None,
+            timeout=None,
         )

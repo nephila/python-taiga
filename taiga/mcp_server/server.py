@@ -12,15 +12,54 @@ import re
 import stat
 from typing import Any, Literal
 
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.types import CallToolResult, InputRequiredResult
 
+from ..exceptions import TaigaException
 from ..models import EpicAttributes, IssueAttributes, TaskAttributes, UserStoryAttributes
 from ..models.models import EpicAttachments, IssueAttachments, TaskAttachments, UserStoryAttachments, WikiAttachments
-from .auth import get_client
+from .auth import get_client, renewal_hint
 from .serialize import apply_payload, to_jsonable
 
-mcp = MCPServer(
+
+class TaigaMCPServer(MCPServer):
+    """`MCPServer` that reports Taiga failures to the caller instead of a generic crash.
+
+    The SDK's `Tool.run` turns any exception that isn't a `ToolError` into an
+    `UnexpectedToolError` whose message is only "Error executing tool <name>", keeping
+    the original as `__cause__`. Both direct calls and the protocol handler go through
+    `call_tool`, so this is the one place to catch it: when the cause is a
+    `TaigaException` (network outage, rejected request, missing credentials, ...), it is
+    re-raised as the `ToolError` the tool would have produced had it raised
+    `ToolError(_describe_error(exc))` itself, like `_patch` does. Other
+    crashes keep the SDK's generic message.
+    """
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        """Call the tool `name`, reporting a `TaigaException` it raised with its real message."""
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError as exc:
+            cause = exc.__cause__
+            if not isinstance(cause, TaigaException):
+                raise
+            raise ToolError(f"Error executing tool {name}: {_describe_error(cause)}") from cause
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Return `"<class>: <message>"` for reporting `exc` to the caller.
+
+    Every place that turns an exception into a `ToolError` (or an error row) goes through
+    here, so a 401 in static-token mode always carries the hint that the token cannot be
+    renewed (see `renewal_hint`).
+    """
+    return f"{type(exc).__name__}: {exc}{renewal_hint(exc)}"
+
+
+mcp = TaigaMCPServer(
     name="taiga",
     instructions=(
         "Tools to read and manage Taiga projects: user stories, tasks, issues, epics, "
@@ -223,7 +262,7 @@ def add_attachment_file(
     except ToolError:
         raise
     except Exception as exc:
-        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
     finally:
         handle.close()
 
@@ -296,7 +335,7 @@ def _patch(resource: Any, fields: dict[str, Any]) -> None:
     try:
         resource.patch(list(fields.keys()), **fields)
     except Exception as exc:
-        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
 
 
 DEFAULT_PAGE_SIZE = 100
@@ -628,7 +667,7 @@ def add_attachment_content(
     except ToolError:
         raise
     except Exception as exc:
-        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
 
 
 @mcp.tool()
@@ -649,7 +688,7 @@ def list_attachments(
     except ToolError:
         raise
     except Exception as exc:
-        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
 
 
 @mcp.tool()
@@ -681,7 +720,7 @@ def delete_attachment(
     except ToolError:
         raise
     except Exception as exc:
-        raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
     return {"status": "deleted", "id": str(attachment_id), "name": name}
 
 
@@ -708,7 +747,7 @@ def create_custom_attribute(
         factory = _ATTRIBUTE_FACTORY[entity_type](client.raw_request)
         return to_jsonable(factory.create(_resolve_project_id(project), name, **attrs))
     except Exception as exc:
-        raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
 
 
 @mcp.tool()
@@ -742,7 +781,7 @@ def delete_custom_attribute(
     except ToolError:
         raise
     except Exception as exc:
-        raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
     return {"status": "deleted", "id": str(attribute_id), "name": name}
 
 
@@ -1386,7 +1425,7 @@ def _link_epic(epic: Any, user_story_id: int) -> dict[str, Any]:
     try:
         return to_jsonable(epic.add_related_user_story(user_story_id))
     except Exception as exc:
-        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        raise ToolError(_describe_error(exc)) from exc
 
 
 @mcp.tool()
@@ -1464,7 +1503,7 @@ def update_work_items(
                     "entity_type": entity_type,
                     "ref": ref,
                     "id": resource.id,
-                    "readback_error": f"{type(exc).__name__}: {exc}",
+                    "readback_error": _describe_error(exc),
                 }
             )
     return results
@@ -1475,7 +1514,7 @@ def _batch_error(item: dict[str, Any], exc: Exception) -> dict[str, Any]:
         "status": "error",
         "entity_type": item.get("entity_type"),
         "ref": item.get("ref"),
-        "error": f"{type(exc).__name__}: {exc}",
+        "error": _describe_error(exc),
     }
 
 

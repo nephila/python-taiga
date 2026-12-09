@@ -42,6 +42,15 @@ class TestAuthApp(unittest.TestCase):
         )
 
     @patch("taiga.client.requests.post")
+    def test_auth_app_network_error_and_timeout(self, requests_post):
+        requests_post.side_effect = requests.exceptions.ReadTimeout("secret-code")
+        api = TaigaAPI(host="host", timeout=7)
+        with self.assertRaises(taiga.exceptions.TaigaNetworkError) as ctx:
+            api.auth_app("valid-app-id", "secret-code", "valid-state")
+        self.assertNotIn("secret-code", str(ctx.exception))
+        self.assertEqual(requests_post.call_args.kwargs["timeout"], 7)
+
+    @patch("taiga.client.requests.post")
     def test_auth_connection_error(self, requests_post):
         requests_post.side_effect = requests.RequestException()
         api = TaigaAPI(host="host")

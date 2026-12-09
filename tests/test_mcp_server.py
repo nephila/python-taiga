@@ -13,10 +13,11 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import requests
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-from taiga.exceptions import TaigaRestException
+from taiga.exceptions import TaigaNetworkError, TaigaRestException
 from taiga.mcp_server import server
+from taiga.mcp_server.auth import ConfigError
 from taiga.requestmaker import RequestMaker
 
 _HISTORY_ENTRY = {
@@ -3253,7 +3254,7 @@ def _multipart_filenames(upload):
     """Run `upload()` through the real Attachments.create + RequestMaker.post; return multipart filenames."""
     bodies = []
 
-    def fake_post(url, headers, data, params, files, verify, proxies):
+    def fake_post(url, headers, data, params, files, verify, proxies, timeout=None):
         bodies.append(requests.Request("POST", url, headers=headers, data=data, files=files).prepare().body)
         response = MagicMock(status_code=201)
         response.json.return_value = {"id": 1, "name": "x", "attached_file": "u", "project": 42, "object_id": 9}
@@ -3398,3 +3399,176 @@ def test_attachment_tools_accept_wiki_page_in_entity_type(tool):
 
     hint = typing.get_type_hints(tool)["entity_type"]
     assert "wiki_page" in typing.get_args(hint)
+
+
+# --- Taiga errors surface as ToolError (central seam) ---------------------------------------
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_call_tool_surfaces_taiga_network_error(mock_get_client):
+    # whoami has no per-tool wrapping: without the central seam the SDK would replace
+    # the network failure with a bare "Error executing tool whoami".
+    mock_get_client.return_value.me.side_effect = TaigaNetworkError(
+        "http://x", 400, "Network error (ReadTimeout)", "GET"
+    )
+
+    with pytest.raises(ToolError, match="TaigaNetworkError.*ReadTimeout") as excinfo:
+        asyncio.run(server.mcp.call_tool("whoami", {}))
+
+    assert not isinstance(excinfo.value, UnexpectedToolError)
+    assert isinstance(excinfo.value.__cause__, TaigaNetworkError)
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_call_tool_surfaces_config_error_from_get_client(mock_get_client):
+    mock_get_client.side_effect = ConfigError("The Taiga MCP server has not been configured with any credentials.")
+
+    with pytest.raises(ToolError, match="ConfigError: The Taiga MCP server has not been configured") as excinfo:
+        asyncio.run(server.mcp.call_tool("list_projects", {}))
+
+    assert not isinstance(excinfo.value, UnexpectedToolError)
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_call_tool_passes_existing_tool_error_through_unchanged(mock_get_client):
+    # A tool's own ToolError keeps the SDK's message as is, with no extra Taiga prefix.
+    mock_get_client.return_value = MagicMock()
+    factories = _attribute_factories()
+    factories["issue"].return_value.create.side_effect = TaigaRestException("url", 400, '{"name": "Duplicated name"}')
+
+    with patch.dict(server._ATTRIBUTE_FACTORY, factories), pytest.raises(ToolError) as excinfo:
+        asyncio.run(
+            server.mcp.call_tool("create_custom_attribute", {"entity_type": "issue", "project": 42, "name": "x"})
+        )
+
+    assert str(excinfo.value) == (
+        'Error executing tool create_custom_attribute: TaigaRestException: {"name": "Duplicated name"}'
+    )
+    assert not isinstance(excinfo.value, UnexpectedToolError)
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_call_tool_leaves_non_taiga_exceptions_to_the_sdk(mock_get_client):
+    mock_get_client.return_value.me.side_effect = RuntimeError("secret internals")
+
+    with pytest.raises(UnexpectedToolError) as excinfo:
+        asyncio.run(server.mcp.call_tool("whoami", {}))
+
+    assert str(excinfo.value) == "Error executing tool whoami"
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_protocol_call_surfaces_taiga_network_error(mock_get_client):
+    # The stdio/protocol handler dispatches through MCPServer.call_tool too: check it end to end
+    # with the SDK's in-process client.
+    from mcp.client.client import Client
+
+    mock_get_client.return_value.me.side_effect = TaigaNetworkError(
+        "http://x", 400, "Network error (ReadTimeout)", "GET"
+    )
+
+    async def _call():
+        async with Client(server.mcp) as client:
+            return await client.call_tool("whoami", {})
+
+    result = asyncio.run(_call())
+
+    assert result.is_error
+    assert result.content[0].text == "Error executing tool whoami: TaigaNetworkError: Network error (ReadTimeout)"
+
+
+# --- 401 in static-token mode carries a renewal hint ---------------------------------------
+
+_STATIC_HINT = (
+    "token expired or invalid; static tokens cannot be renewed - "
+    "restart with a fresh TAIGA_TOKEN or use TAIGA_USERNAME/TAIGA_PASSWORD"
+)
+
+
+def _active_client(on_unauthorized):
+    client = MagicMock()
+    client.raw_request.on_unauthorized = on_unauthorized
+    return client
+
+
+def _expired_401():
+    return TaigaRestException("http://x/api/v1/users/me", 401, '{"detail": "Given token not valid"}', "GET")
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_call_tool_static_token_401_has_renewal_hint(mock_get_client):
+    mock_get_client.return_value.me.side_effect = _expired_401()
+
+    with patch("taiga.mcp_server.auth._client", _active_client(None)), pytest.raises(ToolError) as excinfo:
+        asyncio.run(server.mcp.call_tool("whoami", {}))
+
+    assert str(excinfo.value) == (
+        f'Error executing tool whoami: TaigaRestException: {{"detail": "Given token not valid"}} ({_STATIC_HINT})'
+    )
+
+
+@patch("taiga.mcp_server.server._attachment_target")
+def test_per_tool_wrapper_static_token_401_has_renewal_hint(mock_target):
+    mock_target.side_effect = _expired_401()
+
+    with patch("taiga.mcp_server.auth._client", _active_client(None)), pytest.raises(ToolError) as excinfo:
+        asyncio.run(server.mcp.call_tool("list_attachments", {"entity_type": "issue", "project": 1, "ref": 2}))
+
+    assert str(excinfo.value).endswith(f'TaigaRestException: {{"detail": "Given token not valid"}} ({_STATIC_HINT})')
+
+
+def test_patch_wrapper_static_token_401_has_renewal_hint():
+    resource = MagicMock(version=1)
+    resource.patch.side_effect = _expired_401()
+
+    with patch("taiga.mcp_server.auth._client", _active_client(None)), pytest.raises(ToolError, match="TAIGA_TOKEN"):
+        server._patch(resource, {"subject": "x"})
+
+
+def test_batch_error_row_static_token_401_has_renewal_hint():
+    with patch("taiga.mcp_server.auth._client", _active_client(None)):
+        row = server._batch_error({"entity_type": "issue", "ref": 1}, _expired_401())
+
+    assert row["error"].endswith(f"({_STATIC_HINT})")
+
+
+@patch("taiga.mcp_server.server.get_client")
+def test_call_tool_password_mode_401_has_no_hint(mock_get_client):
+    mock_get_client.return_value.me.side_effect = _expired_401()
+
+    with patch("taiga.mcp_server.auth._client", _active_client(lambda: "t")), pytest.raises(ToolError) as excinfo:
+        asyncio.run(server.mcp.call_tool("whoami", {}))
+
+    assert "static tokens" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        TaigaRestException("http://x", 403, "forbidden", "GET"),
+        TaigaNetworkError("http://x", 400, "Network error (ReadTimeout)", "GET"),
+        RuntimeError("401"),
+    ],
+)
+def test_describe_error_adds_hint_only_for_401(exc):
+    with patch("taiga.mcp_server.auth._client", _active_client(None)):
+        assert server._describe_error(exc) == f"{type(exc).__name__}: {exc}"
+
+
+def test_describe_error_no_hint_before_client_is_built():
+    with patch("taiga.mcp_server.auth._client", None):
+        assert "static tokens" not in server._describe_error(_expired_401())
+
+
+def test_call_tool_override_is_typed_like_the_base():
+    import typing
+
+    ours = typing.get_type_hints(server.TaigaMCPServer.call_tool)
+    base = typing.get_type_hints(MCPServer.call_tool)
+
+    assert ours["return"] == base["return"]
+    assert ours["arguments"] == base["arguments"]
+    assert typing.get_origin(typing.get_args(ours["context"])[0]) is typing.get_origin(
+        typing.get_args(base["context"])[0]
+    )
